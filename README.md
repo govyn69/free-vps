@@ -37,7 +37,7 @@ docker --version
 ### 2. Clone the repository
 
 ```bash
-git clone https://github.com/govyn67/free-vps.git
+git clone https://github.com/govyn69/free-vps.git
 cd free-vps
 ```
 

@@ -1,6 +1,4 @@
-# IL8 VPS Deploy Bot
-
-IL8 is a Discord VPS management bot by INFINITE LABS. It deploys and manages Docker-based VPS containers and provides SSHX web terminal access.
+# Govyn VPS
 
 ## Features
 

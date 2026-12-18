@@ -5,6 +5,7 @@ import sys
 import os
 import re
 import time
+import urllib.request
 import discord
 from discord.ext import commands, tasks
 import docker
@@ -13,6 +14,7 @@ from discord import app_commands
 import sqlite3
 from dotenv import load_dotenv
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 # Load environment variables
 load_dotenv()
@@ -23,13 +25,44 @@ ADMIN_ID = int(os.getenv('ADMIN_ID', 0))  # Admin user ID for checks
 BOT_STATUS_NAME = os.getenv('BOT_STATUS_NAME', 'IL8')
 WATERMARK = os.getenv('WATERMARK', 'Made by INFINITE')
 # VPS Defaults from .env
-DEFAULT_RAM = os.getenv('DEFAULT_RAM', '2g')  # e.g., '2g', '4G'
+DEFAULT_RAM = os.getenv('DEFAULT_RAM', '4g')  # e.g., '4g', '8g'
 DEFAULT_CPU = os.getenv('DEFAULT_CPU', '1')  # Lowered default to '1' to avoid common errors
 DEFAULT_DISK = os.getenv('DEFAULT_DISK', '10G')  # e.g., '20G' - Note: Disk limit not enforced in container
 VPS_HOSTNAME = os.getenv('VPS_HOSTNAME', 'infinite-vps')  # Base hostname, append user ID
 SERVER_LIMIT = int(os.getenv('SERVER_LIMIT', 1))
 TOTAL_SERVER_LIMIT = int(os.getenv('TOTAL_SERVER_LIMIT', 50))  # Global total running server limit
 DATABASE_FILE = os.getenv('DATABASE_FILE', 'bot.db')
+
+# Location / timezone / public IPv4
+VPS_LOCATION = os.getenv('VPS_LOCATION', 'Bangladesh')
+VPS_TIMEZONE = os.getenv('VPS_TIMEZONE', 'Asia/Dhaka')
+try:
+    LOCAL_TZ = ZoneInfo(VPS_TIMEZONE)
+except Exception:
+    LOCAL_TZ = timezone.utc
+PUBLIC_IP_URL = os.getenv('PUBLIC_IP_URL', 'https://api.ipify.org')
+PUBLIC_IP_CACHE_TTL = int(os.getenv('PUBLIC_IP_CACHE_TTL', 300))
+MANUAL_PUBLIC_IP = os.getenv('PUBLIC_IP', '')
+
+_public_ip_cache = {'ip': None, 'fetched_at': 0.0}
+
+def get_public_ip():
+    if MANUAL_PUBLIC_IP:
+        return MANUAL_PUBLIC_IP
+    now = time.time()
+    if _public_ip_cache['ip'] and (now - _public_ip_cache['fetched_at']) < PUBLIC_IP_CACHE_TTL:
+        return _public_ip_cache['ip']
+    try:
+        req = urllib.request.Request(PUBLIC_IP_URL, headers={'User-Agent': 'IL8-Bot'})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            ip = resp.read().decode().strip()
+        if ip:
+            _public_ip_cache['ip'] = ip
+            _public_ip_cache['fetched_at'] = now
+            return ip
+    except Exception as e:
+        logger.error(f"Failed to fetch public IP: {e}")
+    return "Unknown"
 
 # Logging setup
 logging.basicConfig(
@@ -44,6 +77,8 @@ logger = logging.getLogger(__name__)
 
 # Supported operating systems
 OS_IMAGES = {
+    "ubuntu-26.04": ("Ubuntu 26.04", "ubuntu:26.04"),
+    "ubuntu-24.04": ("Ubuntu 24.04", "ubuntu:24.04"),
     "ubuntu-22.04": ("Ubuntu 22.04", "ubuntu:22.04"),
     "debian-11": ("Debian 11", "debian:11"),
 }
@@ -239,7 +274,7 @@ def get_uptime(container_id):
         if output == "<no value>":
             return "Not running"
         start_time = datetime.fromisoformat(output.replace('Z', '+00:00'))
-        now = datetime.now(timezone.utc)
+        now = datetime.now(LOCAL_TZ)
         uptime = now - start_time
         days = uptime.days
         hours, remainder = divmod(uptime.seconds, 3600)
@@ -277,7 +312,7 @@ async def async_docker_run(image, hostname, ram, cpu, disk, container_name):
     cmd = [
         "docker", "run", "-d",
         "--privileged", "--cap-add=ALL",
-        "--restart", "unless-stopped",
+        "--restart", "always",
         f"--memory={ram}",
         f"--cpus={cpu}",
         f"--hostname={hostname}",
@@ -369,14 +404,21 @@ async def async_docker_rm(container_id):
         return False
 
 async def async_install_sshx(container_id, os_type):
-    install_cmd = "apt-get update && apt-get install -y curl wget sudo openssh-client && curl -sSf https://sshx.io/get | sh"
+    install_cmd = (
+        "apt-get update -y && apt-get install -y curl wget sudo openssh-client cron && "
+        "curl -sSf https://sshx.io/get | sh && "
+        "echo '#!/bin/bash' > /root/start_sshx.sh && "
+        "echo 'nohup sshx > /root/sshx_url.txt 2>&1 &' >> /root/start_sshx.sh && "
+        "chmod +x /root/start_sshx.sh && "
+        "(crontab -l 2>/dev/null; echo '@reboot /root/start_sshx.sh') | crontab - 2>/dev/null || true"
+    )
     try:
         proc = await asyncio.create_subprocess_exec(
             "docker", "exec", container_id, "bash", "-c", install_cmd,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE
         )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=120.0)
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=180.0)
         if proc.returncode != 0:
             logger.warning(f"SSHX install warning for {container_id}: {stderr.decode()}")
         else:
@@ -386,35 +428,31 @@ async def async_install_sshx(container_id, os_type):
     except Exception as e:
         logger.error(f"Failed to install SSHX in {container_id}: {e}")
 
-# SSHX capture
-ANSI_ESCAPE_RE = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
-
-async def capture_sshx_link(process):
-    while True:
-        try:
-            output = await asyncio.wait_for(process.stdout.readline(), timeout=30.0)
-            if not output:
-                break
-            output = output.decode('utf-8', errors='ignore').strip()
-            output = ANSI_ESCAPE_RE.sub('', output)
-            if "sshx.io/" in output.lower():
-                match = re.search(r"https://sshx\.io/\S+", output)
-                if match:
-                    return match.group(0).rstrip(".,)]}")
-        except asyncio.TimeoutError:
-            break
-    return None
-
-async def docker_exec_sshx(container_id):
+async def async_start_sshx_background(container_id):
     try:
-        exec_cmd = await asyncio.create_subprocess_exec(
-            "docker", "exec", container_id, "sshx",
+        await asyncio.create_subprocess_exec(
+            "docker", "exec", container_id, "bash", "-c",
+            "pkill -f sshx 2>/dev/null || true; nohup sshx > /root/sshx_url.txt 2>&1 &",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL
+        )
+    except Exception as e:
+        logger.error(f"Failed to start sshx background in {container_id}: {e}")
+
+async def get_sshx_url_from_container(container_id):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "exec", container_id, "cat", "/root/sshx_url.txt",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
-        return exec_cmd
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        content = stdout.decode().strip()
+        match = re.search(r"https://sshx\.io/\S+", content)
+        if match:
+            return match.group(0).rstrip(".,)]}")
     except Exception as e:
-        logger.error(f"SSHX exec failed: {e}")
-        return None
+        logger.error(f"Failed to read SSHX URL from {container_id}: {e}")
+    return None
 
 # Generic regen SSH
 async def regen_ssh_command(interaction: discord.Interaction, vps_identifier, send_response=True, target_user=None):
@@ -434,33 +472,31 @@ async def regen_ssh_command(interaction: discord.Interaction, vps_identifier, se
     if send_response:
         await interaction.response.defer(ephemeral=True)
     container_id = vps['container_id']
-    exec_process = await docker_exec_sshx(container_id)
-    if exec_process:
-        ssh_line = await capture_sshx_link(exec_process)
-        if ssh_line:
-            update_vps_ssh(container_id, ssh_line)
-            embed = discord.Embed(title="New SSHX Session Generated", description=f"[Connect to VPS]({ssh_line})", color=discord.Color.green(), timestamp=datetime.now(timezone.utc))
-            embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
-            try:
-                await target_user.send(embed=embed)
-            except discord.Forbidden:
-                logger.warning(f"Cannot DM user {target_user.id}")
-                if send_response:
-                    embed_dm_fail = discord.Embed(description="New SSHX access link generated but could not send to DMs (privacy settings).", color=discord.Color.orange())
-                    await interaction.followup.send(embed=embed_dm_fail, ephemeral=True)
-                else:
-                    return True
+    await async_start_sshx_background(container_id)
+    await asyncio.sleep(8)
+    ssh_line = await get_sshx_url_from_container(container_id)
+    if ssh_line:
+        update_vps_ssh(container_id, ssh_line)
+        embed = discord.Embed(title="New SSHX Session Generated", description=f"[Connect to VPS]({ssh_line})", color=discord.Color.green(), timestamp=datetime.now(LOCAL_TZ))
+        embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
+        embed.add_field(name="📍 Location", value=VPS_LOCATION, inline=True)
+        embed.add_field(name="🌐 Public IPv4", value=f"`{get_public_ip()}`", inline=True)
+        embed.add_field(name="🕒 Timezone", value=VPS_TIMEZONE, inline=True)
+        try:
+            await target_user.send(embed=embed)
+        except discord.Forbidden:
+            logger.warning(f"Cannot DM user {target_user.id}")
             if send_response:
-                embed_success = discord.Embed(description="New SSHX access link sent to your DMs.", color=discord.Color.green())
-                await interaction.followup.send(embed=embed_success, ephemeral=True)
-            return True
-        else:
-            embed = discord.Embed(description="Failed to generate SSHX access link.", color=discord.Color.red())
-            if send_response:
-                await interaction.followup.send(embed=embed, ephemeral=True)
-            return False
+                embed_dm_fail = discord.Embed(description="New SSHX access link generated but could not send to DMs (privacy settings).", color=discord.Color.orange())
+                await interaction.followup.send(embed=embed_dm_fail, ephemeral=True)
+            else:
+                return True
+        if send_response:
+            embed_success = discord.Embed(description="New SSHX access link sent to your DMs.", color=discord.Color.green())
+            await interaction.followup.send(embed=embed_success, ephemeral=True)
+        return True
     else:
-        embed = discord.Embed(description="Failed to execute SSHX.", color=discord.Color.red())
+        embed = discord.Embed(description="Failed to generate SSHX access link.", color=discord.Color.red())
         if send_response:
             await interaction.followup.send(embed=embed, ephemeral=True)
         return False
@@ -496,7 +532,7 @@ async def manage_vps(interaction: discord.Interaction, vps_identifier, action, t
             update_vps_status(container_id, "running")
     if success:
         os_name = get_os_details(os_type)[0]
-        embed = discord.Embed(title=f"VPS {action.title()}ed Successfully", description=f"OS: {os_name}", color=discord.Color.green(), timestamp=datetime.now(timezone.utc))
+        embed = discord.Embed(title=f"VPS {action.title()}ed Successfully", description=f"OS: {os_name}", color=discord.Color.green(), timestamp=datetime.now(LOCAL_TZ))
         embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
         if action in ["start", "restart"]:
             regen_success = await regen_ssh_command(interaction, vps_identifier, send_response=False, target_user=target_user)
@@ -536,13 +572,17 @@ async def reinstall_vps(interaction: discord.Interaction, vps_identifier, os_typ
     if new_container_id:
         await async_install_sshx(new_container_id, os_type)
         await asyncio.sleep(10)  # Wait longer for install
-        exec_process = await docker_exec_sshx(new_container_id)
-        ssh_line = await capture_sshx_link(exec_process)
+        await async_start_sshx_background(new_container_id)
+        await asyncio.sleep(8)  # Wait for sshx to generate URL
+        ssh_line = await get_sshx_url_from_container(new_container_id)
         if ssh_line:
             add_vps(user_id, new_container_id, new_container_name, os_type, hostname, ssh_line, ram, cpu, disk)
             os_name = get_os_details(os_type)[0]
-            embed = discord.Embed(title="VPS Reinstalled Successfully", description=f"OS: {os_name}\n[Connect to VPS]({ssh_line})", color=discord.Color.green(), timestamp=datetime.now(timezone.utc))
+            embed = discord.Embed(title="VPS Reinstalled Successfully", description=f"OS: {os_name}\n[Connect to VPS]({ssh_line})", color=discord.Color.green(), timestamp=datetime.now(LOCAL_TZ))
             embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
+            embed.add_field(name="📍 Location", value=VPS_LOCATION, inline=True)
+            embed.add_field(name="🌐 Public IPv4", value=f"`{get_public_ip()}`", inline=True)
+            embed.add_field(name="🕒 Timezone", value=VPS_TIMEZONE, inline=True)
             try:
                 await target_user.send(embed=embed)
             except discord.Forbidden:
@@ -583,6 +623,8 @@ async def create_vps(interaction: discord.Interaction, os_type, ram=DEFAULT_RAM,
         host_mem_gb = host_info['MemTotal'] / (1024 ** 3)
         req_cpu = float(cpu)
         req_ram = parse_gb(ram)
+        if ram not in ("4g", "8g"):
+            ram = "4g"
         if req_cpu > host_cpus:
             embed = discord.Embed(description=f"Requested CPU ({req_cpu}) exceeds host limit ({host_cpus}).", color=discord.Color.red())
             await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -610,13 +652,17 @@ async def create_vps(interaction: discord.Interaction, os_type, ram=DEFAULT_RAM,
     await asyncio.sleep(5)  # Wait for container to start
     await async_install_sshx(container_id, os_type)
     await asyncio.sleep(10)  # Wait for install
-    exec_process = await docker_exec_sshx(container_id)
-    ssh_line = await capture_sshx_link(exec_process)
+    await async_start_sshx_background(container_id)
+    await asyncio.sleep(8)  # Wait for sshx to generate URL
+    ssh_line = await get_sshx_url_from_container(container_id)
     if ssh_line:
         add_vps(user_id, container_id, container_name, os_type, hostname, ssh_line, ram, cpu, disk)
         os_name = get_os_details(os_type)[0]
-        embed = discord.Embed(title="VPS Instance Created", description=f"OS: {os_name}\nRAM: {ram} | CPU: {cpu} | Disk: {disk}\n[Connect to VPS]({ssh_line})", color=discord.Color.green(), timestamp=datetime.now(timezone.utc))
+        embed = discord.Embed(title="VPS Instance Created", description=f"OS: {os_name}\nRAM: {ram} | CPU: {cpu} | Disk: {disk}\n[Connect to VPS]({ssh_line})", color=discord.Color.green(), timestamp=datetime.now(LOCAL_TZ))
         embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
+        embed.add_field(name="📍 Location", value=VPS_LOCATION, inline=True)
+        embed.add_field(name="🌐 Public IPv4", value=f"`{get_public_ip()}`", inline=True)
+        embed.add_field(name="🕒 Timezone", value=VPS_TIMEZONE, inline=True)
         try:
             await target_user.send(embed=embed)
         except discord.Forbidden:
@@ -677,7 +723,7 @@ async def admin_manage_vps(interaction: discord.Interaction, target_user_id: int
         success = True
         msg = f"Unsuspended VPS for {target_user}. You can now start it."
     if success:
-        embed = discord.Embed(title="Admin Action Completed", description=msg, color=discord.Color.green(), timestamp=datetime.now(timezone.utc))
+        embed = discord.Embed(title="Admin Action Completed", description=msg, color=discord.Color.green(), timestamp=datetime.now(LOCAL_TZ))
         embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
         await interaction.response.send_message(embed=embed)
     else:
@@ -702,7 +748,7 @@ async def admin_kill_all(interaction: discord.Interaction):
             update_vps_status(cid, "stopped")
             stopped += 1
             logger.info(f"Stopped {cid}")
-    embed = discord.Embed(title="Admin: Kill All Running VPS", description=f"Successfully stopped {stopped} running VPS instances.", color=discord.Color.green(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title="Admin: Kill All Running VPS", description=f"Successfully stopped {stopped} running VPS instances.", color=discord.Color.green(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     await interaction.followup.send(embed=embed)
 
@@ -726,7 +772,7 @@ async def admin_list(interaction: discord.Interaction):
         embed = discord.Embed(description="No VPS instances found.", color=discord.Color.red())
         await interaction.response.send_message(embed=embed)
         return
-    embed = discord.Embed(title="All VPS Instances", color=discord.Color.blue(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title="All VPS Instances", color=discord.Color.blue(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_author(name=bot.user.name, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     for row in all_vps[:25]:
         username = row['username']
@@ -774,7 +820,7 @@ async def admin_list_users(interaction: discord.Interaction):
         embed = discord.Embed(description="No users found.", color=discord.Color.red())
         await interaction.response.send_message(embed=embed)
         return
-    embed = discord.Embed(title="Users Overview", color=discord.Color.blue(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title="Users Overview", color=discord.Color.blue(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_author(name=bot.user.name, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     for row in users[:25]:
         username = row['username']
@@ -811,7 +857,7 @@ async def admin_stats(interaction: discord.Interaction):
     total_ram = sum(parse_gb(row['ram']) for row in rows)
     total_disk = sum(parse_gb(row['disk']) for row in rows)
     conn.close()
-    embed = discord.Embed(title="Bot Statistics", color=discord.Color.blue(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title="Bot Statistics", color=discord.Color.blue(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_author(name=bot.user.name, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     embed.add_field(name="Total Users", value=num_users, inline=True)
     embed.add_field(name="Banned Users", value=num_banned, inline=True)
@@ -843,7 +889,7 @@ async def admin_delete_user(interaction: discord.Interaction, target_user: disco
         delete_vps(container_id)
         deleted += 1
         logger.info(f"Deleted VPS {container_id} for user {user_id}")
-    embed = discord.Embed(description=f"Deleted {deleted} VPS instances for {target_user}.", color=discord.Color.green(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(description=f"Deleted {deleted} VPS instances for {target_user}.", color=discord.Color.green(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     await interaction.followup.send(embed=embed)
 
@@ -856,7 +902,7 @@ async def admin_ban(interaction: discord.Interaction, target_user: discord.User)
         await interaction.response.send_message(embed=embed, ephemeral=True)
         return
     add_ban(target_user.id)
-    embed = discord.Embed(description=f"Banned {target_user} from creating VPS instances.", color=discord.Color.green(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(description=f"Banned {target_user} from creating VPS instances.", color=discord.Color.green(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     await interaction.response.send_message(embed=embed)
 
@@ -869,7 +915,7 @@ async def admin_unban(interaction: discord.Interaction, target_user: discord.Use
         await interaction.response.send_message(embed=embed, ephemeral=True)
         return
     remove_ban(target_user.id)
-    embed = discord.Embed(description=f"Unbanned {target_user}.", color=discord.Color.green(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(description=f"Unbanned {target_user}.", color=discord.Color.green(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     await interaction.response.send_message(embed=embed)
 
@@ -890,7 +936,7 @@ async def admin_vps_info(interaction: discord.Interaction, target_user: discord.
     uptime = get_uptime(container_id)
     stats = get_stats(container_id)
     os_name = get_os_details(vps['os_type'])[0]
-    embed = discord.Embed(title=f"{target_user.name} - VPS Details: {vps['container_name']}", color=discord.Color.blue(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title=f"{target_user.name} - VPS Details: {vps['container_name']}", color=discord.Color.blue(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_author(name=bot.user.name, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     embed.add_field(name="OS", value=os_name, inline=True)
     embed.add_field(name="Hostname", value=vps['hostname'], inline=True)
@@ -901,6 +947,9 @@ async def admin_vps_info(interaction: discord.Interaction, target_user: discord.
     embed.add_field(name="Current Usage", value=f"CPU: {stats['cpu']} | Mem: {stats['mem']}", inline=False)
     embed.add_field(name="Uptime", value=uptime, inline=True)
     embed.add_field(name="Network I/O", value=stats['net'], inline=False)
+    embed.add_field(name="📍 Location", value=VPS_LOCATION, inline=True)
+    embed.add_field(name="🌐 Public IPv4", value=f"`{get_public_ip()}`", inline=True)
+    embed.add_field(name="🕒 Timezone", value=VPS_TIMEZONE, inline=True)
     embed.add_field(name="Created At", value=vps['created_at'], inline=True)
     if vps['ssh_command']:
         ssh_trunc = vps['ssh_command'][:100] + "..." if len(vps['ssh_command']) > 100 else vps['ssh_command']
@@ -923,7 +972,7 @@ async def admin_logs(interaction: discord.Interaction, target_user: discord.User
         return
     container_id = vps['container_id']
     logs = get_logs(container_id, lines)
-    embed = discord.Embed(title=f"Logs for {target_user.name}'s {vps['container_name']}", color=discord.Color.blue(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title=f"Logs for {target_user.name}'s {vps['container_name']}", color=discord.Color.blue(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_author(name=bot.user.name, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     embed.add_field(name="Recent Logs", value=f"```{logs}```", inline=False)
     embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
@@ -1017,25 +1066,33 @@ async def user_logs(interaction: discord.Interaction, vps_identifier: str, lines
         return
     container_id = vps['container_id']
     logs = get_logs(container_id, lines)
-    embed = discord.Embed(title=f"Logs for {vps['container_name']}", color=discord.Color.blue(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title=f"Logs for {vps['container_name']}", color=discord.Color.blue(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_author(name=bot.user.name, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     embed.add_field(name="Recent Logs", value=f"```{logs}```", inline=False)
     embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 # Slash Commands
-@bot.tree.command(name="create", description="Deploy a new VPS instance with default resources")
-@app_commands.describe(os_type="The OS type for the VPS")
+@bot.tree.command(name="create", description="Deploy a new VPS instance (4GB or 8GB RAM only, 24/7)")
+@app_commands.describe(os_type="The OS type for the VPS", ram="RAM size (4GB or 8GB only)")
 @app_commands.choices(os_type=[
+    app_commands.Choice(name="Ubuntu 26.04", value="ubuntu-26.04"),
+    app_commands.Choice(name="Ubuntu 24.04", value="ubuntu-24.04"),
     app_commands.Choice(name="Ubuntu 22.04", value="ubuntu-22.04"),
     app_commands.Choice(name="Debian 11", value="debian-11")
 ])
-async def deploy(interaction: discord.Interaction, os_type: str):
-    await create_vps(interaction, os_type)
+@app_commands.choices(ram=[
+    app_commands.Choice(name="4GB", value="4g"),
+    app_commands.Choice(name="8GB", value="8g")
+])
+async def deploy(interaction: discord.Interaction, os_type: str, ram: str = "4g"):
+    await create_vps(interaction, os_type, ram=ram)
 
 @bot.tree.command(name="admin-create", description="Admin: Create a VPS for a user with optional custom resources")
 @app_commands.describe(target_user="The target user", os_type="OS type", ram="RAM e.g. 2g (optional)", cpu="CPU cores (optional)", disk="Disk e.g. 20G (optional)")
 @app_commands.choices(os_type=[
+    app_commands.Choice(name="Ubuntu 26.04", value="ubuntu-26.04"),
+    app_commands.Choice(name="Ubuntu 24.04", value="ubuntu-24.04"),
     app_commands.Choice(name="Ubuntu 22.04", value="ubuntu-22.04"),
     app_commands.Choice(name="Debian 11", value="debian-11")
 ])
@@ -1047,6 +1104,8 @@ async def admin_create(interaction: discord.Interaction, target_user: discord.Us
     ram = ram or DEFAULT_RAM
     cpu = cpu or DEFAULT_CPU
     disk = disk or DEFAULT_DISK
+    if ram not in ("4g", "8g"):
+        ram = "4g"
     if get_total_instances() >= TOTAL_SERVER_LIMIT:
         embed = discord.Embed(description=f"Global server limit reached: {TOTAL_SERVER_LIMIT} total running instances.", color=discord.Color.red())
         await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -1065,7 +1124,7 @@ async def vps_info(interaction: discord.Interaction, vps_identifier: str = None)
     uptime = get_uptime(container_id)
     stats = get_stats(container_id)
     os_name = get_os_details(vps['os_type'])[0]
-    embed = discord.Embed(title=f"VPS Details: {vps['container_name']}", color=discord.Color.blue(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title=f"VPS Details: {vps['container_name']}", color=discord.Color.blue(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_author(name=bot.user.name, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     embed.add_field(name="OS", value=os_name, inline=True)
     embed.add_field(name="Hostname", value=vps['hostname'], inline=True)
@@ -1076,6 +1135,9 @@ async def vps_info(interaction: discord.Interaction, vps_identifier: str = None)
     embed.add_field(name="Current Usage", value=f"CPU: {stats['cpu']} | Mem: {stats['mem']}", inline=False)
     embed.add_field(name="Uptime", value=uptime, inline=True)
     embed.add_field(name="Network I/O", value=stats['net'], inline=False)
+    embed.add_field(name="📍 Location", value=VPS_LOCATION, inline=True)
+    embed.add_field(name="🌐 Public IPv4", value=f"`{get_public_ip()}`", inline=True)
+    embed.add_field(name="🕒 Timezone", value=VPS_TIMEZONE, inline=True)
     embed.add_field(name="Created At", value=vps['created_at'], inline=True)
     if vps['ssh_command']:
         ssh_trunc = vps['ssh_command'][:100] + "..." if len(vps['ssh_command']) > 100 else vps['ssh_command']
@@ -1106,10 +1168,12 @@ async def restart_vps(interaction: discord.Interaction, vps_identifier: str):
 @bot.tree.command(name="reinstall", description="Reinstall your VPS with a new OS")
 @app_commands.describe(vps_identifier="VPS ID or Name", os_type="The new OS type")
 @app_commands.choices(os_type=[
+    app_commands.Choice(name="Ubuntu 26.04", value="ubuntu-26.04"),
+    app_commands.Choice(name="Ubuntu 24.04", value="ubuntu-24.04"),
     app_commands.Choice(name="Ubuntu 22.04", value="ubuntu-22.04"),
     app_commands.Choice(name="Debian 11", value="debian-11")
 ])
-async def reinstall(interaction: discord.Interaction, vps_identifier: str, os_type: str = "ubuntu-22.04"):
+async def reinstall(interaction: discord.Interaction, vps_identifier: str, os_type: str = "ubuntu-24.04"):
     await reinstall_vps(interaction, vps_identifier, os_type)
 
 @bot.tree.command(name="list", description="List all your VPS instances")
@@ -1119,7 +1183,7 @@ async def list_vps(interaction: discord.Interaction):
         embed = discord.Embed(description="You have no VPS instances.", color=discord.Color.red())
         await interaction.response.send_message(embed=embed, ephemeral=True)
         return
-    embed = discord.Embed(title="Your VPS Instances", color=discord.Color.blue(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title="Your VPS Instances", color=discord.Color.blue(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_author(name=bot.user.name, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     for vps in vps_list[:25]:
         status_emoji = "🟢" if vps['status'] == "running" else "🔴"
@@ -1147,7 +1211,7 @@ async def remove_vps(interaction: discord.Interaction, vps_identifier: str):
     await asyncio.sleep(2)
     await async_docker_rm(container_id)
     delete_vps(container_id)
-    embed = discord.Embed(title="VPS Removed Successfully", color=discord.Color.green(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title="VPS Removed Successfully", color=discord.Color.green(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -1175,13 +1239,13 @@ async def admin_kill_all_cmd(interaction: discord.Interaction):
 @bot.tree.command(name="ping", description="Check the bot's latency")
 async def ping(interaction: discord.Interaction):
     latency = round(bot.latency * 1000)
-    embed = discord.Embed(title="🏓 Pong!", description=f"Latency: {latency}ms", color=discord.Color.green(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title="🏓 Pong!", description=f"Latency: {latency}ms", color=discord.Color.green(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @bot.tree.command(name="help", description="View help and command list")
 async def help_cmd(interaction: discord.Interaction):
-    embed = discord.Embed(title="VPS Bot Help", color=discord.Color.blue(), timestamp=datetime.now(timezone.utc))
+    embed = discord.Embed(title="VPS Bot Help", color=discord.Color.blue(), timestamp=datetime.now(LOCAL_TZ))
     embed.set_author(name=bot.user.name, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     embed.set_footer(text=WATERMARK, icon_url=bot.user.avatar.url if bot.user.avatar else None)
     embed.add_field(name="**User Commands**", value="", inline=False)
@@ -1232,12 +1296,68 @@ async def sync_statuses():
             logger.error(f"Status sync error for {cid}: {e}")
     conn.close()
 
+# Keepalive loop: ensures VPSes stay online 24/7 (restarted automatically if Docker/host restarts or container stops)
+@tasks.loop(minutes=2)
+async def keepalive_vps():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT container_id, status, suspended FROM vps')
+    rows = cursor.fetchall()
+    conn.close()
+    for row in rows:
+        cid = row['container_id']
+        if row['suspended']:
+            continue
+        try:
+            out = subprocess.check_output(["docker", "inspect", "-f", "{{.State.Status}}", cid], stderr=subprocess.STDOUT).decode().strip()
+        except subprocess.CalledProcessError:
+            out = "notfound"
+        except Exception as e:
+            logger.error(f"Keepalive inspect error {cid}: {e}")
+            continue
+        if row['status'] == "running" and out != "running":
+            logger.info(f"Keepalive restarting {cid} (docker state: {out})")
+            if await async_docker_start(cid):
+                update_vps_status(cid, "running")
+                await async_start_sshx_background(cid)
+        elif row['status'] != "running" and out == "running":
+            update_vps_status(cid, "running")
+        # Ensure SSHX stays alive inside running containers
+        if out == "running":
+            try:
+                sshx_check = subprocess.check_output(
+                    ["docker", "exec", cid, "bash", "-c", "pgrep -f sshx >/dev/null 2>&1 && echo RUNNING || echo STOPPED"],
+                    stderr=subprocess.STDOUT, timeout=10
+                ).decode().strip()
+                if sshx_check != "RUNNING":
+                    logger.info(f"Keepalive restarting sshx in {cid}")
+                    await async_start_sshx_background(cid)
+            except Exception:
+                pass
+
+# Refresh cached public IPv4 periodically
+@tasks.loop(minutes=10)
+async def refresh_public_ip():
+    get_public_ip()
+    logger.info(f"Public IPv4 refreshed: {get_public_ip()}")
+
 # Events
 @bot.event
 async def on_ready():
     change_status.start()
     sync_statuses.start()
+    keepalive_vps.start()
+    refresh_public_ip.start()
     logger.info(f'Bot ready: {bot.user}')
+    # Auto-recover VPSes that should be running after the bot was offline
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT container_id FROM vps WHERE status = "running" AND suspended = 0')
+    to_start = [row['container_id'] for row in cursor.fetchall()]
+    conn.close()
+    for cid in to_start:
+        asyncio.create_task(async_docker_start(cid))
+        asyncio.create_task(async_start_sshx_background(cid))
     try:
         synced = await bot.tree.sync()
         logger.info(f'Synced {len(synced)} commands')
